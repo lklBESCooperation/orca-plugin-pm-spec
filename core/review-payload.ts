@@ -225,16 +225,18 @@ export function buildGatewayReviewPayload(
   }
 ): GatewayReviewPayload {
   if (!parsed.frontmatter) {
-    throw new Error('Cannot build review payload without valid frontmatter')
+    throw new Error('E_LINT_ERRORS: 缺少有效头信息，无法构建评审内容')
   }
   const extracted = extractSpecItems(parsed)
   if (extracted.length === 0 || extracted.length > MAX_REVIEW_ITEMS) {
-    throw new Error(`items must contain 1-${MAX_REVIEW_ITEMS} entries (got ${extracted.length})`)
+    throw new Error(
+      `E_LINT_ERRORS: 评审条目数量需在 1～${MAX_REVIEW_ITEMS} 之间（当前 ${extracted.length}）`
+    )
   }
   const encoder = new TextEncoder()
-  const items: GatewayReviewItem[] = extracted.map((item, index) => {
+  const items: GatewayReviewItem[] = extracted.map((item) => {
     if (encoder.encode(item.markdown).byteLength > MAX_ITEM_MARKDOWN_BYTES) {
-      throw new Error(`items[${index}].markdown exceeds 64 KiB`)
+      throw new Error(`E_TOO_LARGE: 评审条目 ${item.anchor} 内容超过 64 KiB 上限`)
     }
     return {
       anchor: item.anchor,

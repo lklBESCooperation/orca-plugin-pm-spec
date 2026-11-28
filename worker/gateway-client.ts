@@ -158,7 +158,10 @@ export class GatewayClient {
   }): Promise<T> {
     const cfg = await this.readConfig()
     if (!cfg.configured) {
-      throw new Error('E_GATEWAY_NOT_CONFIGURED: 请先配置分享网关')
+      const detail = cfg.hostUnreadableError
+        ? `请先配置分享网关 (${cfg.hostUnreadableError})`
+        : '请先配置分享网关'
+      throw new Error(`E_GATEWAY_NOT_CONFIGURED: ${detail}`)
     }
     const delays = options.method === 'GET' ? GET_DELAYS : WRITE_DELAYS
     let rateLimitRetried = false
@@ -178,34 +181,58 @@ export class GatewayClient {
         if (res.status === 401 || res.status === 403) {
           throw new GatewayRequestError('E_GATEWAY_AUTH: 网关令牌无效或无权限', false)
         }
-        if (res.status === 429 && !rateLimitRetried) {
-          rateLimitRetried = true
-          const waitMs = parseRetryAfterMs(res.headers.get('retry-after'))
-          this.orca.log(`[pmspec] gateway 429 path=${options.path} retryAfterMs=${waitMs}`)
-          await sleep(waitMs)
-          attempt -= 1
-          continue
+        if (res.status === 429) {
+          if (!rateLimitRetried) {
+            rateLimitRetried = true
+            const waitMs = parseRetryAfterMs(res.headers.get('retry-after'))
+            this.orca.log(`[pmspec] gateway 429 path=${options.path} retryAfterMs=${waitMs}`)
+            await sleep(waitMs)
+            attempt -= 1
+            continue
+          }
+          throw new GatewayRequestError(
+            'E_GATEWAY_RATE_LIMITED: 分享网关请求过于频繁，请稍后重试',
+            false
+          )
         }
         if (RETRYABLE_HTTP.has(res.status)) {
           throw new GatewayRequestError(`HTTP ${res.status}`, true)
         }
         const text = await res.text()
-        const rawParsed: unknown = text ? JSON.parse(text) : {}
+        let rawParsed: unknown = {}
+        let parseFailed = false
+        if (text) {
+          try {
+            rawParsed = JSON.parse(text)
+          } catch {
+            parseFailed = true
+          }
+        }
+        if (parseFailed) {
+          if (!res.ok) {
+            const msg = res.status >= 500 ? '网关服务异常' : `HTTP ${res.status}`
+            throw new GatewayRequestError(`E_GATEWAY_UNREACHABLE: ${msg}`, false)
+          }
+          throw new GatewayRequestError('E_GATEWAY_BAD_RESPONSE: 分享网关返回非 JSON 响应', false)
+        }
         const jsonObj =
           typeof rawParsed === 'object' && rawParsed !== null && !Array.isArray(rawParsed)
             ? Object.fromEntries(Object.entries(rawParsed))
-            : {}
+            : null
         if (!res.ok) {
-          if (res.status === 409 && jsonObj.code === 'spec_review_version_exists') {
+          if (res.status === 409 && jsonObj?.code === 'spec_review_version_exists') {
             throw new GatewayRequestError('E_GATEWAY_CONFLICT: 该版本已发布过评审', false)
           }
           const msg =
             res.status >= 500
               ? '网关服务异常'
-              : typeof jsonObj.message === 'string'
+              : typeof jsonObj?.message === 'string'
                 ? jsonObj.message
                 : `HTTP ${res.status}`
           throw new GatewayRequestError(`E_GATEWAY_UNREACHABLE: ${msg}`, false)
+        }
+        if (!jsonObj) {
+          throw new GatewayRequestError('E_GATEWAY_BAD_RESPONSE: 分享网关响应格式异常', false)
         }
         // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: requestJson callers define exact gateway response contract T for 2xx JSON responses.
         return jsonObj as T

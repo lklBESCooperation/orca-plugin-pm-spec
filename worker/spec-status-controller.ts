@@ -1,5 +1,4 @@
 import { existsSync, watch, type FSWatcher } from 'node:fs'
-import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { RunView, SpecSummary } from '../src/protocol.ts'
 import type { WorkspaceConfig } from '../core/spec-types.ts'
@@ -7,8 +6,10 @@ import { appendLocalMetric } from './local-metrics.ts'
 import { findOpenReviewSummary } from './review-cache.ts'
 import { listRunsForSpec } from './review-prompt.ts'
 import {
+  type ResolvedWorkspace,
   loadAndLintSpec,
   resolveActiveWorkspace,
+  resolveSpecsRootDir,
   scanWorkspaceSpecEntries,
   toLintIssueView
 } from './spec-workspace.ts'
@@ -18,7 +19,7 @@ export function watchWorkspaceSpecs(
   config: WorkspaceConfig,
   onSpecChanged: (specId: string) => void
 ): () => void {
-  const root = join(workspacePath, config.specsDir)
+  const root = resolveSpecsRootDir(workspacePath, config.specsDir)
   let watcher: FSWatcher | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -101,6 +102,9 @@ export function buildSpecSummary(
 export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () => Promise<boolean>) {
   let stopWatcher: (() => void) | null = null
   let watchedWsPath: string | null = null
+  let lastStatusBarSig: string | null = null
+  const lastLintCacheSig = new Map<string, string>()
+  const lastKnownSpecSha = new Map<string, string>()
 
   const updateStatusBar = async (specId?: string, counts?: { error: number; warning: number }) => {
     const tone = !counts
@@ -110,15 +114,22 @@ export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () =>
         : counts.warning > 0
           ? ('warning' as const)
           : ('neutral' as const)
+    const text =
+      specId && counts
+        ? `${specId} · ${counts.error} 错误 · ${counts.warning} 警告`
+        : '需求中心'
+    const tooltip = specId ? `打开需求中心：${specId}` : '打开需求中心'
+    const sig = `${tone}\0${text}\0${tooltip}`
+    if (lastStatusBarSig === sig) {
+      return
+    }
+    lastStatusBarSig = sig
     await orca.host
       .call('statusBar.update', {
         id: 'pmspec-status',
-        text:
-          specId && counts
-            ? `${specId} · ${counts.error} 错误 · ${counts.warning} 警告`
-            : '需求中心',
+        text,
         tone,
-        tooltip: specId ? `打开需求中心：${specId}` : '打开需求中心'
+        tooltip
       })
       .catch(() => undefined)
   }
@@ -134,19 +145,28 @@ export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () =>
       issues: loaded.report.issues.map(toLintIssueView),
       durationMs: loaded.report.durationMs
     }
-    await orca.storage.set(`lint:${wsId}:${specId}`, cached)
+    const cacheKey = `lint:${wsId}:${specId}`
+    const sig = `${cached.sha256}:${cached.counts.error}:${cached.counts.warning}`
+    if (lastLintCacheSig.get(cacheKey) !== sig) {
+      lastLintCacheSig.set(cacheKey, sig)
+      await orca.storage.set(cacheKey, cached)
+    }
     return cached
   }
 
-  const runAndBroadcastLint = async (
+  const runSpecLint = async (
     wsId: string,
     wsPath: string,
     config: WorkspaceConfig,
-    specId: string
+    specId: string,
+    options: { broadcast: boolean }
   ) => {
     const loaded = await loadAndLintSpec(wsPath, config, specId, 'edit')
+    lastKnownSpecSha.set(`${wsPath}::${specId}`, loaded.parsed.rawSha256)
     const cached = await cacheLint(wsId, loaded, specId)
-    orca.panels.post('pmspec.lint.updated', { specId, ...loaded.report.counts })
+    if (options.broadcast) {
+      orca.panels.post('pmspec.lint.updated', { specId, ...loaded.report.counts })
+    }
     await updateStatusBar(specId, loaded.report.counts)
     const on = await metricsOn()
     await appendLocalMetric(
@@ -160,8 +180,36 @@ export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () =>
     return { loaded, cached }
   }
 
-  const refreshWatcher = async () => {
-    const resolved = await resolveActiveWorkspace(orca).catch(() => null)
+  const runLint = (wsId: string, wsPath: string, config: WorkspaceConfig, specId: string) =>
+    runSpecLint(wsId, wsPath, config, specId, { broadcast: false })
+
+  const runAndBroadcastLint = (
+    wsId: string,
+    wsPath: string,
+    config: WorkspaceConfig,
+    specId: string
+  ) => runSpecLint(wsId, wsPath, config, specId, { broadcast: true })
+
+  const handleWatchedSpecChange = async (
+    wsId: string,
+    wsPath: string,
+    config: WorkspaceConfig,
+    specId: string
+  ) => {
+    const loaded = await loadAndLintSpec(wsPath, config, specId, 'edit')
+    const key = `${wsPath}::${specId}`
+    if (lastKnownSpecSha.get(key) === loaded.parsed.rawSha256) {
+      return
+    }
+    lastKnownSpecSha.set(key, loaded.parsed.rawSha256)
+    await cacheLint(wsId, loaded, specId)
+    orca.panels.post('pmspec.lint.updated', { specId, ...loaded.report.counts })
+    await updateStatusBar(specId, loaded.report.counts)
+  }
+
+  const refreshWatcher = async (preResolved?: ResolvedWorkspace | null) => {
+    const resolved =
+      preResolved !== undefined ? preResolved : await resolveActiveWorkspace(orca).catch(() => null)
     if (!resolved?.ok) {
       stopWatcher?.()
       stopWatcher = null
@@ -173,35 +221,35 @@ export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () =>
       stopWatcher?.()
       watchedWsPath = resolved.workspace.path
       stopWatcher = watchWorkspaceSpecs(resolved.workspace.path, resolved.config, (specId) => {
-        void runAndBroadcastLint(
+        void handleWatchedSpecChange(
           resolved.workspace.id,
           resolved.workspace.path,
           resolved.config,
           specId
         ).catch(() => undefined)
       })
-    }
-    const selected = await orca.storage.get(`selectedSpec:${resolved.workspace.id}`)
-    const cached =
-      typeof selected === 'string'
-        ? await orca.storage.get(`lint:${resolved.workspace.id}:${selected}`)
-        : null
-    if (
-      typeof selected === 'string' &&
-      cached &&
-      typeof cached === 'object' &&
-      'counts' in cached &&
-      cached.counts &&
-      typeof cached.counts === 'object' &&
-      'error' in cached.counts &&
-      'warning' in cached.counts &&
-      typeof cached.counts.error === 'number' &&
-      typeof cached.counts.warning === 'number'
-    ) {
-      await updateStatusBar(selected, {
-        error: cached.counts.error,
-        warning: cached.counts.warning
-      })
+      const selected = await orca.storage.get(`selectedSpec:${resolved.workspace.id}`)
+      const cached =
+        typeof selected === 'string'
+          ? await orca.storage.get(`lint:${resolved.workspace.id}:${selected}`)
+          : null
+      if (
+        typeof selected === 'string' &&
+        cached &&
+        typeof cached === 'object' &&
+        'counts' in cached &&
+        cached.counts &&
+        typeof cached.counts === 'object' &&
+        'error' in cached.counts &&
+        'warning' in cached.counts &&
+        typeof cached.counts.error === 'number' &&
+        typeof cached.counts.warning === 'number'
+      ) {
+        await updateStatusBar(selected, {
+          error: cached.counts.error,
+          warning: cached.counts.warning
+        })
+      }
     }
   }
 
@@ -209,11 +257,15 @@ export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () =>
     stopWatcher?.()
     stopWatcher = null
     watchedWsPath = null
+    lastStatusBarSig = null
+    lastLintCacheSig.clear()
+    lastKnownSpecSha.clear()
   }
 
   const listSpecs = async () => {
     const resolved = await resolveActiveWorkspace(orca)
     if (!resolved.ok) {
+      await refreshWatcher(resolved)
       const emptySpecs: SpecSummary[] = []
       return {
         workspace: resolved.workspace,
@@ -222,7 +274,7 @@ export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () =>
         specs: emptySpecs
       }
     }
-    await refreshWatcher()
+    await refreshWatcher(resolved)
     const specs: SpecSummary[] = []
     for (const entry of await scanWorkspaceSpecEntries(resolved.workspace.path, resolved.config)) {
       const loaded = await loadAndLintSpec(
@@ -231,6 +283,7 @@ export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () =>
         entry.specId,
         'edit'
       )
+      lastKnownSpecSha.set(`${resolved.workspace.path}::${entry.specId}`, loaded.parsed.rawSha256)
       await cacheLint(resolved.workspace.id, loaded, entry.specId)
       const [latestRun] = await listRunsForSpec(resolved.workspace.path, entry.specId)
       specs.push(
@@ -245,5 +298,5 @@ export function createSpecStatusController(orca: OrcaWorkerApi, metricsOn: () =>
     return { workspace: resolved.workspace, unsupportedReason: null, configErrors: [], specs }
   }
 
-  return { cacheLint, runAndBroadcastLint, refreshWatcher, listSpecs, dispose }
+  return { cacheLint, runLint, runAndBroadcastLint, refreshWatcher, listSpecs, dispose }
 }
