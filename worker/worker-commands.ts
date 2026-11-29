@@ -39,8 +39,8 @@ export function registerWorkerCommands(
   }
 
   orca.commands.register('pmspec.openHub', async () => {
-    await orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => undefined)
-    return '请在右侧栏打开「需求中心」面板'
+    await orca.host.call('commands.run', { action: 'sidebar.left.toggle' }).catch(() => undefined)
+    return '请在左侧栏打开「需求中心」页面'
   })
 
   orca.commands.register('pmspec.newSpec', async (args) => {
@@ -59,8 +59,8 @@ export function registerWorkerCommands(
       })
       return `已创建规格 ${created.specId}`
     }
-    await orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => undefined)
-    return '请在需求中心面板填写 ID 与标题创建规格'
+    await orca.host.call('commands.run', { action: 'sidebar.left.toggle' }).catch(() => undefined)
+    return '请在左侧栏打开「需求中心」页面填写 ID 与标题创建规格'
   })
 
   orca.commands.register('pmspec.lintCurrent', () =>
