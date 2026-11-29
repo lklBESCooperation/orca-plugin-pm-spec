@@ -229,15 +229,15 @@ function MetricTile({
   hint: string
 }) {
   return (
-    <Box border radius="md" padding="sm" background="card">
+    <Box border radius="md" padding="md" background="card">
       <Stack gap="xs">
-        <Row justify="between" align="center" gap="xs">
-          <Text muted size="xs">
-            {label}
-          </Text>
+        <Text muted size="xs">
+          {label}
+        </Text>
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={2}>{value}</Heading>
           <Badge tone={tone}>{hint}</Badge>
         </Row>
-        <Heading level={2}>{value}</Heading>
       </Stack>
     </Box>
   )
@@ -284,10 +284,10 @@ function SpecItemCard({
             </Text>
             <Badge tone="neutral">v{spec.version}</Badge>
           </Row>
-          <Row gap="xs" align="center">
+          <Row gap="xs" align="center" wrap>
             <Button
-              size="xs"
-              variant="ghost"
+              size="sm"
+              variant="outline"
               icon="file-text"
               disabled={openingFileId !== null || openingId !== null}
               onPress={onOpenFile}
@@ -295,7 +295,7 @@ function SpecItemCard({
               {openingFileId === spec.specId ? '打开中…' : '打开文档'}
             </Button>
             <Button
-              size="xs"
+              size="sm"
               variant="solid"
               tone="accent"
               icon="next"
@@ -397,7 +397,7 @@ export function SpecListView(props: SpecListViewProps) {
             icon="refresh"
             label="刷新列表"
             tooltip="刷新需求列表"
-            variant="ghost"
+            variant="outline"
             size="sm"
             disabled={refreshing}
             onPress={() => void handleRefreshList(props)}
@@ -430,7 +430,7 @@ export function SpecListView(props: SpecListViewProps) {
       ) : null}
 
       {props.specs.length > 0 ? (
-        <Grid minItemWidth="xs" gap="sm">
+        <Grid minItemWidth="sm" gap="sm">
           <MetricTile
             label="全部需求"
             value={statusCounts.all}
