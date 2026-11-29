@@ -1,6 +1,6 @@
 {
   "name": "orca-plugin-pm-spec",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "需求中心 (lkl.pm-spec) — 结构化产品需求规格校验、AI 现状感知预检、评审快照与网页评审回流插件",
