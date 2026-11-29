@@ -1,13 +1,14 @@
 import { defineCheck } from 'orca/testing'
+import type { SpecSummary, UnsupportedReason, WorkspaceInfo } from './protocol.ts'
 
-const LOCAL_WS = {
+const LOCAL_WS: WorkspaceInfo = {
   id: 'folder:pm-spec-demo',
   name: 'pay-specs',
   path: '/Users/pm/pay-specs',
   hostId: 'local'
 }
 
-const SAMPLE_SPECS = [
+const SAMPLE_SPECS: SpecSummary[] = [
   {
     specId: 'PAY-REFUND-001',
     title: '商户自助退款',
@@ -66,6 +67,10 @@ const gwStatus = (configured: boolean) => ({
   authMode: 'static' as const,
   effectiveGatewayUrl: configured ? 'https://share.example.com' : '',
   hasPluginOverride: false,
+  envGatewayUrl: '',
+  envTokenStored: false,
+  envUrlVar: null,
+  envTokenVar: null,
   hostGatewayUrl: configured ? 'https://share.example.com' : null,
   hostConnected: configured,
   hostEnvOverrideActive: false,
@@ -74,9 +79,9 @@ const gwStatus = (configured: boolean) => ({
 const GATEWAY_OK = gwStatus(true)
 const GATEWAY_UNCONFIGURED = gwStatus(false)
 const listScenario = (
-  workspace: Record<string, unknown> | null,
-  unsupportedReason: string | null,
-  specs: typeof SAMPLE_SPECS = [],
+  workspace: WorkspaceInfo | null,
+  unsupportedReason: UnsupportedReason | null,
+  specs: SpecSummary[] = [],
   gateway = GATEWAY_OK
 ) => ({
   requests: {
@@ -286,5 +291,29 @@ export default defineCheck({
     persisted: { plugin: { 'pmspec.route': 'gateway' } },
     settings: { gatewayUrl: '' },
     requests: { 'spec.list': OK_LIST, 'gateway.status': GATEWAY_UNCONFIGURED }
+  },
+  'gateway-env': {
+    persisted: { plugin: { 'pmspec.route': 'gateway' } },
+    settings: { gatewayUrl: '' },
+    requests: {
+      'spec.list': OK_LIST,
+      'gateway.status': {
+        configured: true,
+        tokenStored: true,
+        protection: 'os-keyring' as const,
+        source: 'env' as const,
+        authMode: 'static' as const,
+        effectiveGatewayUrl: 'https://env-gw.example.com',
+        hasPluginOverride: false,
+        envGatewayUrl: 'https://env-gw.example.com',
+        envTokenStored: true,
+        envUrlVar: 'ORCA_ARTIFACTS_API_URL',
+        envTokenVar: 'ORCA_CLOUD_AUTH_TOKEN',
+        hostGatewayUrl: null,
+        hostConnected: false,
+        hostEnvOverrideActive: false,
+        hostUnreadableError: null
+      }
+    }
   }
 })
