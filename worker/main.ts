@@ -128,6 +128,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('spec.list', () => runPanel(() => statusCtrl.listSpecs()))
 
+  const openSpecInEditor = async (workspaceId: string, path: string): Promise<void> => {
+    await orca.host.call('workspace.open', { workspaceId }).catch(() => undefined)
+    await orca.host.call('editor.open', { workspaceId, path })
+  }
+
   orca.panels.handle('spec.create', ({ specId, title }) =>
     withWs(async (ws, config) => {
       const created = await createSpecFile(ws.path, config, { specId, title })
@@ -138,9 +143,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       )
       await statusCtrl.runLint(ws.id, ws.path, config, created.specId)
       await orca.storage.set(`selectedSpec:${ws.id}`, created.specId)
-      await orca.host
-        .call('editor.open', { workspaceId: ws.id, path: created.path })
-        .catch(() => undefined)
+      await openSpecInEditor(ws.id, created.path).catch(() => undefined)
       return created
     })
   )
@@ -195,10 +198,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('spec.open', ({ specId }) =>
     withWs(async (ws, config) => {
-      await orca.host.call('editor.open', {
-        workspaceId: ws.id,
-        path: getSpecFilePaths(ws.path, config, specId).relPosixPath
-      })
+      await openSpecInEditor(ws.id, getSpecFilePaths(ws.path, config, specId).relPosixPath)
       return { opened: true }
     })
   )
