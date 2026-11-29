@@ -96,8 +96,16 @@ export async function readSpecSnapshot(
     readFile(jsonPath, 'utf8'),
     readFile(mdPath, 'utf8')
   ])
-  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: snapshot manifests under .pmspec/snapshots are written atomically by writeSpecSnapshot.
-  return { manifest: JSON.parse(manifestRaw) as SnapshotManifest, markdown }
+  try {
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: snapshot manifests under .pmspec/snapshots are written atomically by writeSpecSnapshot.
+    const manifest = JSON.parse(manifestRaw) as SnapshotManifest
+    if (!manifest || typeof manifest.sha256 !== 'string' || typeof manifest.version !== 'number') {
+      throw new Error('invalid manifest')
+    }
+    return { manifest, markdown }
+  } catch {
+    throw new Error(`E_SNAPSHOT_CORRUPT: 版本 ${version} 快照清单已损坏，请重新保存快照`)
+  }
 }
 
 export async function diffSpecSnapshotVersions(
