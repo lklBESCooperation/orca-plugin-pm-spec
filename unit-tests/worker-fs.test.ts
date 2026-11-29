@@ -19,7 +19,12 @@ import {
   compareRepoSnapshotsAfter
 } from '../worker/repo-taint-check.ts'
 import { stageGuardExtensionFiles } from '../worker/guard-staging.ts'
-import { writeSpecSnapshot } from '../worker/snapshot-store.ts'
+import { readSpecSnapshot, writeSpecSnapshot } from '../worker/snapshot-store.ts'
+import {
+  createSpecFile,
+  getSpecFilePaths,
+  scanWorkspaceSpecEntries
+} from '../worker/spec-workspace.ts'
 
 const tempDirs: string[] = []
 
@@ -298,5 +303,41 @@ describe('pm-spec worker filesystem and verification logic', () => {
     expect(guardSrc).toContain('../core/pi-guard-policy.ts')
     expect(policySrc).toContain('validateSubmittedFindings')
     expect(yamlVendor.length).toBeGreaterThan(1000)
+  })
+
+  it('rejects empty, relative, or root workspace paths and keeps spec files strictly under active workspace', async () => {
+    const config = makeConfig()
+    for (const badPath of ['', '   ', '.', 'relative/ws', '/']) {
+      await expect(Promise.resolve().then(() => getSpecFilePaths(badPath, config, 'PAY-REFUND-001'))).rejects.toThrow()
+      await expect(
+        createSpecFile(badPath, config, { specId: 'PAY-REFUND-001', title: '测试退款' })
+      ).rejects.toThrow()
+      await expect(scanWorkspaceSpecEntries(badPath, config)).rejects.toThrow()
+    }
+
+    const ws = makeTempDir('pmspec-ws-path-')
+    const badSpecsDirConfig = { ...config, specsDir: '../escape' }
+    await expect(
+      Promise.resolve().then(() => getSpecFilePaths(ws, badSpecsDirConfig, 'PAY-REFUND-001'))
+    ).rejects.toThrow()
+
+    const created = await createSpecFile(ws, config, {
+      specId: 'PAY-REFUND-001',
+      title: '测试退款'
+    })
+    expect(created.path).toBe('specs/PAY-REFUND-001/spec.md')
+    const entries = await scanWorkspaceSpecEntries(ws, config)
+    expect(entries.map((entry) => entry.specId)).toEqual(['PAY-REFUND-001'])
+    expect(entries[0]!.specPath.startsWith(`${ws}/specs/PAY-REFUND-001/`)).toBe(true)
+  })
+
+  it('throws E_SNAPSHOT_CORRUPT when snapshot manifest JSON is invalid', async () => {
+    const ws = makeTempDir('pmspec-snap-corrupt-')
+    const snapDir = join(ws, '.pmspec', 'snapshots', 'PAY-REFUND-001')
+    await mkdir(snapDir, { recursive: true })
+    await writeFile(join(snapDir, 'v1.md'), VALID_SPEC, 'utf8')
+    await writeFile(join(snapDir, 'v1.json'), '{not-valid-json', 'utf8')
+
+    await expect(readSpecSnapshot(ws, 'PAY-REFUND-001', 1)).rejects.toThrow(/E_SNAPSHOT_CORRUPT/)
   })
 })

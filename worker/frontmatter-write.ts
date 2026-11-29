@@ -78,12 +78,12 @@ export async function bumpSpecVersionOnDisk(
   filePath: string,
   expectedSha256: string,
   currentVersion: number
-): Promise<{ version: number }> {
+): Promise<{ version: number; sha256: string }> {
   const nextVersion = currentVersion + 1
-  await updateFrontmatterStatusAndVersion(filePath, {
+  const updated = await updateFrontmatterStatusAndVersion(filePath, {
     expectedSha256,
     version: nextVersion,
     status: 'draft'
   })
-  return { version: nextVersion }
+  return { version: nextVersion, sha256: updated.sha256 }
 }

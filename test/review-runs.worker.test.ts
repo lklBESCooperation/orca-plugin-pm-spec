@@ -1155,3 +1155,240 @@ describe('E43-E46: Gateway retries, auth handling, keyring guard, and local L023
     }
   })
 })
+
+describe('HUB-439: workspace path safety, bumpVersion/detail loop prevention, and review.publish error codes', () => {
+  test('workspace.init and spec.create reject root workspace path and stay strictly inside active workspace', async () => {
+    const badHost = mockHost({
+      settings: { collectLocalMetrics: false },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-root',
+          branch: 'main',
+          displayName: 'root',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-root', kind: 'folder', name: 'root', path: '/', branch: null, hostId: null }
+          ],
+          truncated: false
+        }
+      }
+    })
+    const badWorker = await mountWorker(main, { host: badHost })
+    try {
+      await assert.rejects(
+        () => badWorker.request('workspace.init', {}),
+        /E_NO_WORKSPACE/
+      )
+      await assert.rejects(
+        () => badWorker.request('spec.create', { specId: 'PAY-ROOT-001', title: '禁止根目录' }),
+        /E_NO_WORKSPACE/
+      )
+    } finally {
+      await badWorker.deactivate()
+    }
+
+    const freshDir = mkdtempSync(join(tmpdir(), 'pmspec-hub439-ws-'))
+    tempDirs.push(freshDir)
+    const goodHost = mockHost({
+      settings: { collectLocalMetrics: false },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-good',
+          branch: 'main',
+          displayName: 'good',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-good', kind: 'folder', name: 'good', path: freshDir, branch: null, hostId: null }
+          ],
+          truncated: false
+        }
+      }
+    })
+    const goodWorker = await mountWorker(main, { host: goodHost })
+    try {
+      const initRes = await goodWorker.request('workspace.init', {})
+      assert.equal(initRes.created, true)
+      const pmspecText = await readFile(join(freshDir, 'pmspec.json'), 'utf8')
+      assert.match(pmspecText, /"specsDir": "specs"/)
+
+      const created = await goodWorker.request('spec.create', {
+        specId: 'PAY-INIT-001',
+        title: '新建规格验证'
+      })
+      assert.equal(created.path, 'specs/PAY-INIT-001/spec.md')
+      const specText = await readFile(join(freshDir, 'specs', 'PAY-INIT-001', 'spec.md'), 'utf8')
+      assert.match(specText, /id: 'PAY-INIT-001'/)
+    } finally {
+      await goodWorker.deactivate()
+    }
+  })
+
+  test('spec.detail and spec.bumpVersion avoid pmspec.lint.updated loops and normalize host/fs errors', async () => {
+    const wsDir = await setupWorkspace(['PAY-BUMP-001'])
+    const host = mockHost({
+      settings: { collectLocalMetrics: false },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-1',
+          branch: 'main',
+          displayName: 'ws-1',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-1', kind: 'folder', name: 'ws-1', path: wsDir, branch: null, hostId: null },
+            { id: 'ws-2', kind: 'folder', name: 'ws-2', path: wsDir, branch: null, hostId: null }
+          ],
+          truncated: false
+        }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      const listed = await worker.request('spec.list', {})
+      assert.equal(listed.specs.length, 1)
+
+      const detail1 = await worker.request('spec.detail', { specId: 'PAY-BUMP-001' })
+      assert.equal(detail1.summary.version, 1)
+
+      await worker.request('spec.lint', { specId: 'PAY-BUMP-001' })
+
+      const bump1 = await worker.request('spec.bumpVersion', { specId: 'PAY-BUMP-001' })
+      assert.equal(bump1.version, 2)
+      const bump2 = await worker.request('spec.bumpVersion', { specId: 'PAY-BUMP-001' })
+      assert.equal(bump2.version, 3)
+
+      const detailAfter = await worker.request('spec.detail', { specId: 'PAY-BUMP-001' })
+      assert.equal(detailAfter.summary.version, 3)
+
+      const lintBroadcasts = worker.posts.filter((p) => p.event === 'pmspec.lint.updated')
+      assert.equal(lintBroadcasts.length, 0)
+
+      await worker.emit('workspace.changed', {
+        context: { workspaceId: 'ws-1', branch: 'main', displayName: 'ws-1', terminals: [] }
+      })
+      await worker.emit('workspace.changed', {
+        context: {
+          workspaceId: 'ws-1',
+          branch: 'main',
+          displayName: 'ws-1',
+          terminals: [{ id: 'term-1', title: 'pi' }]
+        }
+      })
+      await worker.emit('workspace.changed', {
+        context: { workspaceId: 'ws-2', branch: 'main', displayName: 'ws-2', terminals: [] }
+      })
+      const wsBroadcasts = worker.posts.filter((p) => p.event === 'pmspec.workspace.changed')
+      assert.equal(wsBroadcasts.length, 2)
+
+      assert.match(
+        main.normalizePanelError(Object.assign(new Error('请求过多'), { code: 'rate_limited' })).message,
+        /^E_RATE_LIMITED:/
+      )
+      assert.match(
+        main.normalizePanelError(Object.assign(new Error('ENOENT: missing'), { code: 'ENOENT' }))
+          .message,
+        /^E_NOT_FOUND:/
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('review.publish returns explicit E_* error codes instead of E_UNKNOWN across failure modes and succeeds cleanly', async () => {
+    const wsDir = await setupWorkspace(['PAY-PUB-001'])
+    const baseHost = mockHost({
+      settings: { collectLocalMetrics: false },
+      secrets: {
+        [HOST_SHARE_GATEWAY_SECRET_KEY]: JSON.stringify({
+          gatewayUrl: 'https://host-gw.example.com',
+          authMode: 'static',
+          token: 'host-tok',
+          connected: true,
+          envOverrideActive: false,
+          unreadableError: null
+        })
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-1',
+          branch: 'main',
+          displayName: 'ws-1',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-1', kind: 'folder', name: 'ws-1', path: wsDir, branch: null, hostId: null }
+          ],
+          truncated: false
+        }
+      }
+    })
+
+    const worker = await mountWorker(main, { host: baseHost })
+    try {
+      await assert.rejects(
+        () => worker.request('review.publish', { specId: 'PAY-PUB-001', version: 0 }),
+        /E_INVALID_PARAMS/
+      )
+
+      const snap = await worker.request('spec.snapshot', { specId: 'PAY-PUB-001' })
+      assert.equal(snap.version, 1)
+
+      let mode: '429' | 'non-json' | 'incomplete' | 'ok' = '429'
+      globalThis.fetch = Object.assign(
+        async (): Promise<Response> => {
+          if (mode === '429') {
+            return new Response('too many', { status: 429, headers: { 'retry-after': '0' } })
+          }
+          if (mode === 'non-json') {
+            return new Response('<html>bad gateway</html>', { status: 200 })
+          }
+          if (mode === 'incomplete') {
+            return new Response(JSON.stringify({ slug: 'rev-partial' }), { status: 200 })
+          }
+          return new Response(
+            JSON.stringify({
+              slug: 'rev-pub-ok',
+              editToken: 'edit-tok-1',
+              reviewerKey: 'rev-key-1',
+              createdAt: '2026-11-28T00:00:00Z',
+              expiresAt: '2026-12-12T00:00:00Z',
+              specVersion: 1
+            }),
+            { status: 201 }
+          )
+        },
+        { preconnect: originalFetch.preconnect }
+      )
+
+      await assert.rejects(
+        () => worker.request('review.publish', { specId: 'PAY-PUB-001', version: 1 }),
+        /E_GATEWAY_RATE_LIMITED/
+      )
+
+      mode = 'non-json'
+      await assert.rejects(
+        () => worker.request('review.publish', { specId: 'PAY-PUB-001', version: 1 }),
+        /E_GATEWAY_BAD_RESPONSE/
+      )
+
+      mode = 'incomplete'
+      await assert.rejects(
+        () => worker.request('review.publish', { specId: 'PAY-PUB-001', version: 1 }),
+        /E_GATEWAY_BAD_RESPONSE/
+      )
+
+      mode = 'ok'
+      const published = await worker.request('review.publish', { specId: 'PAY-PUB-001', version: 1 })
+      assert.equal(published.slug, 'rev-pub-ok')
+      assert.equal(published.status, 'open')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+})

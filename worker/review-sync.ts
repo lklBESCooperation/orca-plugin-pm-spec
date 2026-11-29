@@ -48,10 +48,16 @@ export async function publishSpecReview(params: {
   metricsEnabled: boolean
 }): Promise<ReviewView> {
   const { orca, gateway, wsPath, config, specId, version, metricsEnabled } = params
+  if (!Number.isInteger(version) || version < 1) {
+    throw new Error(`E_INVALID_PARAMS: 无效的发布版本号 ${String(version)}`)
+  }
   const snap = await readSpecSnapshot(wsPath, specId, version)
   const { specPath, relPosixPath } = getSpecFilePaths(wsPath, config, specId)
   const loaded = snap ? null : await loadAndLintSpec(wsPath, config, specId, 'publish')
   const parsed = snap ? parseSpec(snap.markdown, relPosixPath) : loaded!.parsed
+  if (snap && !parsed.frontmatter) {
+    throw new Error(`E_SNAPSHOT_CORRUPT: 版本 ${version} 快照头信息无效`)
+  }
   const evidence = snap
     ? await verifySpecEvidenceRefs(parsed.evidenceRefs, wsPath, config)
     : loaded!.evidence
@@ -82,11 +88,37 @@ export async function publishSpecReview(params: {
     payload,
     buildReviewIdempotencyKey(specId, version, snapshotSha256)
   )
+  if (
+    !created ||
+    typeof created.slug !== 'string' ||
+    !created.slug.trim() ||
+    typeof created.editToken !== 'string' ||
+    !created.editToken.trim() ||
+    typeof created.reviewerKey !== 'string' ||
+    !created.reviewerKey.trim() ||
+    typeof created.createdAt !== 'string' ||
+    typeof created.expiresAt !== 'string' ||
+    typeof created.specVersion !== 'number'
+  ) {
+    throw new Error('E_GATEWAY_BAD_RESPONSE: 分享网关返回评审信息不完整')
+  }
 
-  await Promise.all([
-    orca.secrets.set(editTokenKey(created.slug), created.editToken),
-    orca.secrets.set(reviewerSecretKey(created.slug), created.reviewerKey)
-  ])
+  try {
+    await Promise.all([
+      orca.secrets.set(editTokenKey(created.slug), created.editToken),
+      orca.secrets.set(reviewerSecretKey(created.slug), created.reviewerKey)
+    ])
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '')
+        : ''
+    if (code === 'rate_limited') {
+      throw new Error('E_RATE_LIMITED: 系统请求过于频繁，请稍后重试')
+    }
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new Error(`E_SECRETS_UNAVAILABLE: 保存评审凭据失败 (${detail})`)
+  }
   for (const old of await listCachedReviews(wsPath, specId)) {
     if (old.status === 'open' && old.slug !== created.slug && old.specVersion < version) {
       await closeReviewBySlug(orca, gateway, wsPath, old.slug, snapshotSha256).catch(
