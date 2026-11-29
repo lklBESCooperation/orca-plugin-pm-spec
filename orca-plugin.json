@@ -4,7 +4,7 @@
   "publisher": "lkl",
   "id": "pm-spec",
   "name": "需求中心",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "结构化产品需求规格：校验、AI 现状感知预检、评审快照与网页评审回流。",
   "license": "MIT",
   "homepage": "https://github.com/lkl-hubo/orca-plugin-pm-spec",
