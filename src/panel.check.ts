@@ -287,6 +287,43 @@ export default defineCheck({
       }
     ]
   }),
+  'multi-tabs-open': {
+    persisted: {
+      plugin: { 'pmspec.activeTab': 'lint' },
+      workspace: {
+        'pmspec.selectedSpecId': 'PAY-SETTLE-002',
+        'pmspec.tabs': {
+          tabs: [
+            { id: 'list', kind: 'list', title: '需求列表', closable: false },
+            {
+              id: 'spec:PAY-REFUND-001',
+              kind: 'detail',
+              specId: 'PAY-REFUND-001',
+              title: '商户自助退款',
+              closable: true
+            },
+            {
+              id: 'spec:PAY-SETTLE-002',
+              kind: 'detail',
+              specId: 'PAY-SETTLE-002',
+              title: '清结算手续费返还',
+              closable: true
+            },
+            { id: 'gateway', kind: 'gateway', title: '网关设置', closable: true }
+          ],
+          activeTabId: 'spec:PAY-SETTLE-002'
+        }
+      }
+    },
+    requests: {
+      'spec.list': OK_LIST,
+      'gateway.status': GATEWAY_OK,
+      'spec.detail': {
+        ...BASE_DETAIL,
+        summary: SAMPLE_SPECS[1]
+      }
+    }
+  },
   'gateway-unconfigured': {
     persisted: { plugin: { 'pmspec.route': 'gateway' } },
     settings: { gatewayUrl: '' },

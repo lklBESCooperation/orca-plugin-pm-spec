@@ -18,8 +18,28 @@ import {
   type HelpKind,
   type PanelErrorInfo
 } from './panel-error-feedback.tsx'
+import {
+  activateTabInState,
+  closeOtherTabsInState,
+  closeTabInState,
+  createGatewayTab,
+  createInitialTabsState,
+  createSpecTab,
+  GATEWAY_TAB_ID,
+  getActiveTab,
+  hydrateTabsStateFromLegacy,
+  LIST_TAB_ID,
+  normalizeTabsState,
+  openTabInState,
+  reconcileTabsWithWorkspaceSpecs,
+  syncSpecTabTitles,
+  type PanelTabId,
+  type PanelTabItem,
+  type PanelTabsState
+} from './panel-tabs.ts'
 import type { RunView, SpecSummary, UnsupportedReason, WorkspaceInfo } from './protocol.ts'
 import { GatewaySetupView, type GatewayStatusInfo } from './views/gateway-setup-view.tsx'
+import { PanelTabBar } from './views/panel-tab-bar.tsx'
 import {
   SpecDetailView,
   type DetailTabKey,
@@ -34,20 +54,22 @@ type SpecListData = {
   configErrors: string[]
   specs: SpecSummary[]
 }
+type DetailCacheEntry = { loading: boolean; data: SpecDetailData | null }
 
 const routeAtom = atom<RouteKind>('pmspec.route', 'list', { persist: 'plugin' })
 const selectedSpecIdAtom = atom<string | null>('pmspec.selectedSpecId', null, {
   persist: 'workspace'
 })
 const activeTabAtom = atom<DetailTabKey>('pmspec.activeTab', 'lint', { persist: 'plugin' })
+const tabsStateAtom = atom<PanelTabsState>('pmspec.tabs', createInitialTabsState(), {
+  persist: 'workspace'
+})
 const listStateAtom = atom<{ loading: boolean; data: SpecListData | null }>({
   loading: true,
   data: null
 })
-const detailStateAtom = atom<{ loading: boolean; data: SpecDetailData | null }>({
-  loading: false,
-  data: null
-})
+const detailBySpecIdAtom = atom<Record<string, DetailCacheEntry>>({})
+const detailSubTabBySpecIdAtom = atom<Record<string, DetailTabKey>>({})
 const gatewayStatusAtom = atom<GatewayStatusInfo | null>(null)
 const gatewayUrlAtom = atom('')
 const reviewAgentAtom = atom('pi')
@@ -65,7 +87,93 @@ function clearFeedback(): void {
 
 function reportError(error: unknown, context?: { specId?: string }): void {
   set(bannerNoticeAtom, null)
-  set(bannerErrorAtom, parseErrorInfo(error, context?.specId ?? read(selectedSpecIdAtom)))
+  const activeTab = getActiveTab(read(tabsStateAtom))
+  const fallbackSpecId =
+    context?.specId ?? (activeTab.kind === 'detail' ? activeTab.specId : read(selectedSpecIdAtom))
+  set(bannerErrorAtom, parseErrorInfo(error, fallbackSpecId))
+}
+
+function isOpenSpecTab(state: PanelTabsState, specId: string): boolean {
+  return state.tabs.some((tab) => tab.kind === 'detail' && tab.specId === specId)
+}
+
+function findSpecTitleFromList(specId: string): string | undefined {
+  return read(listStateAtom).data?.specs.find((spec) => spec.specId === specId)?.title
+}
+
+function getDetailSubTab(specId: string): DetailTabKey {
+  return read(detailSubTabBySpecIdAtom)[specId] ?? read(activeTabAtom)
+}
+
+function setDetailSubTab(specId: string, subTab: DetailTabKey): void {
+  update(detailSubTabBySpecIdAtom, (prev) =>
+    prev[specId] === subTab ? prev : { ...prev, [specId]: subTab }
+  )
+  const activeTab = getActiveTab(read(tabsStateAtom))
+  if (activeTab.kind === 'detail' && activeTab.specId === specId) {
+    set(activeTabAtom, subTab)
+  }
+}
+
+function syncLegacyAtomsFromActiveTab(state: PanelTabsState): void {
+  const active = getActiveTab(state)
+  if (active.kind === 'detail') {
+    set(routeAtom, 'detail')
+    set(selectedSpecIdAtom, active.specId)
+    set(activeTabAtom, getDetailSubTab(active.specId))
+  } else if (active.kind === 'gateway') {
+    set(routeAtom, 'gateway')
+  } else {
+    set(routeAtom, 'list')
+  }
+}
+
+function commitTabsState(next: PanelTabsState): void {
+  set(tabsStateAtom, next)
+  syncLegacyAtomsFromActiveTab(next)
+}
+
+function pruneRemovedSpecCaches(
+  prevTabs: readonly PanelTabItem[],
+  nextTabs: readonly PanelTabItem[]
+): void {
+  const survivingSpecIds = new Set<string>()
+  for (const tab of nextTabs) {
+    if (tab.kind === 'detail') {
+      survivingSpecIds.add(tab.specId)
+    }
+  }
+  const removedSpecIds: string[] = []
+  for (const tab of prevTabs) {
+    if (tab.kind === 'detail' && !survivingSpecIds.has(tab.specId)) {
+      removedSpecIds.push(tab.specId)
+    }
+  }
+  if (removedSpecIds.length === 0) {
+    return
+  }
+  update(detailBySpecIdAtom, (prev) => {
+    let changed = false
+    const next = { ...prev }
+    for (const specId of removedSpecIds) {
+      if (specId in next) {
+        delete next[specId]
+        changed = true
+      }
+    }
+    return changed ? next : prev
+  })
+  update(detailSubTabBySpecIdAtom, (prev) => {
+    let changed = false
+    const next = { ...prev }
+    for (const specId of removedSpecIds) {
+      if (specId in next) {
+        delete next[specId]
+        changed = true
+      }
+    }
+    return changed ? next : prev
+  })
 }
 
 async function loadGatewayInfo(signal?: AbortSignal): Promise<void> {
@@ -185,6 +293,13 @@ function loadSpecList(
         return null
       }
       set(listStateAtom, { loading: false, data })
+      if (!data.unsupportedReason && data.specs.length > 0) {
+        const currentTabs = read(tabsStateAtom)
+        const syncedTabs = syncSpecTabTitles(currentTabs, data.specs)
+        if (syncedTabs !== currentTabs) {
+          commitTabsState(syncedTabs)
+        }
+      }
       return data
     } catch (error) {
       if (!signal?.aborted) {
@@ -217,16 +332,34 @@ function loadSpecDetail(
     return existing
   }
   lastDetailStartedAt.set(specId, Date.now())
-  update(detailStateAtom, (prev) => ({ loading: true, data: prev.data }))
+  update(detailBySpecIdAtom, (prev) => ({
+    ...prev,
+    [specId]: { loading: true, data: prev[specId]?.data ?? null }
+  }))
   const run = (async () => {
     try {
       const detail = await plugin.request('spec.detail', { specId })
       if (!signal?.aborted) {
-        set(detailStateAtom, { loading: false, data: detail })
+        const currentTabs = read(tabsStateAtom)
+        if (isOpenSpecTab(currentTabs, specId)) {
+          update(detailBySpecIdAtom, (prev) => ({
+            ...prev,
+            [specId]: { loading: false, data: detail }
+          }))
+          const syncedTabs = syncSpecTabTitles(currentTabs, [
+            { specId, title: detail.summary.title }
+          ])
+          if (syncedTabs !== currentTabs) {
+            commitTabsState(syncedTabs)
+          }
+        }
       }
     } catch (error) {
       if (!signal?.aborted) {
-        update(detailStateAtom, (prev) => ({ loading: false, data: prev.data }))
+        update(detailBySpecIdAtom, (prev) => ({
+          ...prev,
+          [specId]: { loading: false, data: prev[specId]?.data ?? null }
+        }))
         reportError(error, { specId })
       }
     } finally {
@@ -241,27 +374,87 @@ function loadSpecDetail(
   return run
 }
 
-async function openSpecDetail(specId: string, tab?: DetailTabKey): Promise<void> {
+async function openSpecTab(specId: string, tab?: DetailTabKey): Promise<void> {
   clearFeedback()
-  set(selectedSpecIdAtom, specId)
   if (tab) {
-    set(activeTabAtom, tab)
+    setDetailSubTab(specId, tab)
   }
-  set(routeAtom, 'detail')
+  const nextTabs = openTabInState(
+    read(tabsStateAtom),
+    createSpecTab(specId, findSpecTitleFromList(specId))
+  )
+  commitTabsState(nextTabs)
   await loadSpecDetail(specId, undefined, { force: true })
 }
 
+function openGatewayTab(): void {
+  clearFeedback()
+  commitTabsState(openTabInState(read(tabsStateAtom), createGatewayTab()))
+  void loadGatewayInfo()
+}
+
+function activateTabSideEffects(state: PanelTabsState): void {
+  const active = getActiveTab(state)
+  if (active.kind === 'detail') {
+    const cached = read(detailBySpecIdAtom)[active.specId]
+    if (!cached || (!cached.loading && !cached.data)) {
+      void loadSpecDetail(active.specId)
+    }
+  } else if (active.kind === 'gateway') {
+    void loadGatewayInfo()
+  }
+}
+
+function selectPanelTab(tabId: PanelTabId): void {
+  clearFeedback()
+  const prev = read(tabsStateAtom)
+  const next = activateTabInState(prev, tabId)
+  if (next === prev) {
+    return
+  }
+  commitTabsState(next)
+  activateTabSideEffects(next)
+}
+
+function closePanelTab(tabId: PanelTabId): void {
+  clearFeedback()
+  const prev = read(tabsStateAtom)
+  const next = closeTabInState(prev, tabId)
+  if (next === prev) {
+    return
+  }
+  pruneRemovedSpecCaches(prev.tabs, next.tabs)
+  commitTabsState(next)
+  activateTabSideEffects(next)
+}
+
+function closeOtherPanelTabs(keepTabId: PanelTabId): void {
+  clearFeedback()
+  const prev = read(tabsStateAtom)
+  const next = closeOtherTabsInState(prev, keepTabId)
+  if (next === prev) {
+    return
+  }
+  pruneRemovedSpecCaches(prev.tabs, next.tabs)
+  commitTabsState(next)
+  activateTabSideEffects(next)
+}
+
 function patchRunInDetail(run: RunView): void {
-  update(detailStateAtom, (prev) => {
-    if (!prev.data || prev.data.summary.specId !== run.specId) {
+  update(detailBySpecIdAtom, (prev) => {
+    const entry = prev[run.specId]
+    if (!entry?.data || entry.data.summary.specId !== run.specId) {
       return prev
     }
-    const idx = prev.data.runs.findIndex((item) => item.runId === run.runId)
+    const idx = entry.data.runs.findIndex((item) => item.runId === run.runId)
     const runs =
       idx === -1
-        ? [run, ...prev.data.runs]
-        : prev.data.runs.map((item, i) => (i === idx ? run : item))
-    return { ...prev, data: { ...prev.data, runs } }
+        ? [run, ...entry.data.runs]
+        : entry.data.runs.map((item, i) => (i === idx ? run : item))
+    return {
+      ...prev,
+      [run.specId]: { ...entry, data: { ...entry.data, runs } }
+    }
   })
 }
 
@@ -297,11 +490,17 @@ function startWorkspaceInit(): void {
     .finally(() => set(pendingInitAtom, false))
 }
 
-function FeedbackHeader({ workspacePath }: { workspacePath: string | null }) {
+function FeedbackHeader({
+  workspacePath,
+  selectedSpecId
+}: {
+  workspacePath: string | null
+  selectedSpecId: string | null
+}) {
   return (
     <GlobalFeedback
       workspacePath={workspacePath}
-      selectedSpecId={read(selectedSpecIdAtom)}
+      selectedSpecId={selectedSpecId}
       errorInfo={read(bannerErrorAtom)}
       notice={read(bannerNoticeAtom)}
       helpKind={read(helpKindAtom)}
@@ -310,12 +509,8 @@ function FeedbackHeader({ workspacePath }: { workspacePath: string | null }) {
       onClearFeedback={clearFeedback}
       onDismissNotice={() => set(bannerNoticeAtom, null)}
       onToggleHelp={toggleHelp}
-      onNavigateDetail={(specId, tab) => void runBusyTask(() => openSpecDetail(specId, tab))}
-      onNavigateGateway={() => {
-        clearFeedback()
-        set(routeAtom, 'gateway')
-        void loadGatewayInfo()
-      }}
+      onNavigateDetail={(specId, tab) => void runBusyTask(() => openSpecTab(specId, tab))}
+      onNavigateGateway={openGatewayTab}
       onOpenSpecFile={(specId) =>
         void runBusyTask(() => plugin.request('spec.open', { specId }).then(() => undefined))
       }
@@ -323,7 +518,7 @@ function FeedbackHeader({ workspacePath }: { workspacePath: string | null }) {
         void runBusyTask(async () => {
           patchRunInDetail(await plugin.request('review.start', { specId }))
           clearFeedback()
-          await openSpecDetail(specId, 'precheck')
+          await openSpecTab(specId, 'precheck')
         })
       }
       onBumpVersion={(specId, tip) =>
@@ -347,7 +542,7 @@ function FeedbackHeader({ workspacePath }: { workspacePath: string | null }) {
             clearFeedback()
             set(bannerNoticeAtom, `网关连接正常（${res.latencyMs} ms）`)
           } else {
-            set(routeAtom, 'gateway')
+            openGatewayTab()
           }
         })
       }
@@ -364,12 +559,31 @@ function FeedbackHeader({ workspacePath }: { workspacePath: string | null }) {
 
 export function setup(ctx: PanelContext): void {
   resetLoadTracking()
-  const reloadDetail = (specId?: string) => {
-    const active = read(selectedSpecIdAtom)
-    if (read(routeAtom) === 'detail' && active && (!specId || active === specId)) {
-      void loadSpecDetail(active, ctx.signal)
+  const normalizedTabs = normalizeTabsState(read(tabsStateAtom))
+  const initialTabs = hydrateTabsStateFromLegacy(normalizedTabs, {
+    route: read(routeAtom),
+    selectedSpecId: read(selectedSpecIdAtom)
+  })
+  const initialActiveTab = getActiveTab(initialTabs)
+  if (initialActiveTab.kind === 'detail') {
+    setDetailSubTab(initialActiveTab.specId, read(activeTabAtom))
+  }
+  commitTabsState(initialTabs)
+
+  const reloadDetailIfOpen = (specId?: string) => {
+    const currentTabs = read(tabsStateAtom)
+    if (specId) {
+      if (isOpenSpecTab(currentTabs, specId)) {
+        void loadSpecDetail(specId, ctx.signal)
+      }
+      return
+    }
+    const active = getActiveTab(currentTabs)
+    if (active.kind === 'detail') {
+      void loadSpecDetail(active.specId, ctx.signal)
     }
   }
+
   ctx.subscriptions.push(
     { dispose: resetLoadTracking },
     plugin.on('pmspec.lint.updated', ({ specId, error, warning }) => {
@@ -377,8 +591,7 @@ export function setup(ctx: PanelContext): void {
       if (!found && !inFlightList) {
         void loadSpecList(ctx.signal)
       }
-      const active = read(selectedSpecIdAtom)
-      if (read(routeAtom) !== 'detail' || active !== specId) {
+      if (!isOpenSpecTab(read(tabsStateAtom), specId)) {
         return
       }
       // `spec.detail` itself calls `runAndBroadcastLint`, which emits `pmspec.lint.updated`.
@@ -400,18 +613,21 @@ export function setup(ctx: PanelContext): void {
       patchRunInList(run)
       if (run.status !== 'launching' && run.status !== 'running' && run.status !== 'collecting') {
         void loadSpecList(ctx.signal, { force: true })
-        reloadDetail(run.specId)
+        reloadDetailIfOpen(run.specId)
       }
     }),
     plugin.on('pmspec.review.updated', ({ slug, openIssues }) => {
       patchReviewIssuesInList(slug, openIssues)
-      const detail = read(detailStateAtom).data
-      if (
-        read(routeAtom) === 'detail' &&
-        detail?.reviews.some((rev) => rev.slug === slug) &&
-        !inFlightDetails.has(detail.summary.specId)
-      ) {
-        reloadDetail(detail.summary.specId)
+      const currentTabs = read(tabsStateAtom)
+      const detailMap = read(detailBySpecIdAtom)
+      for (const [specId, entry] of Object.entries(detailMap)) {
+        if (
+          isOpenSpecTab(currentTabs, specId) &&
+          entry.data?.reviews.some((rev) => rev.slug === slug) &&
+          !inFlightDetails.has(specId)
+        ) {
+          void loadSpecDetail(specId, ctx.signal)
+        }
       }
     }),
     plugin.on('pmspec.workspace.changed', () => {
@@ -420,68 +636,68 @@ export function setup(ctx: PanelContext): void {
         if (ctx.signal.aborted) {
           return
         }
-        const selected = read(selectedSpecIdAtom)
-        const exists = Boolean(
-          list &&
-          !list.unsupportedReason &&
-          selected &&
-          list.specs.some((s) => s.specId === selected)
-        )
-        if (!exists && read(routeAtom) === 'detail') {
-          set(routeAtom, 'list')
-          set(detailStateAtom, { loading: false, data: null })
-        } else if (exists && selected && read(routeAtom) === 'detail') {
-          void loadSpecDetail(selected, ctx.signal, { force: true })
+        const prevTabs = read(tabsStateAtom)
+        if (!list || list.unsupportedReason) {
+          const reconciled = reconcileTabsWithWorkspaceSpecs(prevTabs, new Set())
+          pruneRemovedSpecCaches(prevTabs.tabs, reconciled.tabs)
+          commitTabsState(reconciled)
+          return
+        }
+        const validIds = new Set(list.specs.map((spec) => spec.specId))
+        const reconciled = reconcileTabsWithWorkspaceSpecs(prevTabs, validIds)
+        const synced = syncSpecTabTitles(reconciled, list.specs)
+        pruneRemovedSpecCaches(prevTabs.tabs, synced.tabs)
+        commitTabsState(synced)
+        const active = getActiveTab(synced)
+        if (active.kind === 'detail') {
+          void loadSpecDetail(active.specId, ctx.signal, { force: true })
         }
       })
     }),
     settings.onDidChange(() => void loadGatewayInfo(ctx.signal))
   )
+
   void loadGatewayInfo(ctx.signal)
   void loadSpecList(ctx.signal)
-  const initialSpecId = read(selectedSpecIdAtom)
-  if (initialSpecId && read(routeAtom) === 'detail') {
-    void loadSpecDetail(initialSpecId, ctx.signal)
+  if (initialActiveTab.kind === 'detail') {
+    void loadSpecDetail(initialActiveTab.specId, ctx.signal)
   }
 }
 
 export default function Panel() {
-  const route = read(routeAtom)
-  const selectedSpecId = read(selectedSpecIdAtom)
+  const tabsState = normalizeTabsState(read(tabsStateAtom))
+  const activeTab = getActiveTab(tabsState)
   const listState = read(listStateAtom)
-  const detailState = read(detailStateAtom)
+  const detailBySpecId = read(detailBySpecIdAtom)
+  const detailSubTabs = read(detailSubTabBySpecIdAtom)
   const gatewayStatus = read(gatewayStatusAtom)
   const workspacePath = listState.data?.workspace?.path ?? null
+  const gatewayConfigured = gatewayStatus?.configured ?? false
+  const openSpecIds = tabsState.tabs
+    .filter((tab): tab is Extract<PanelTabItem, { kind: 'detail' }> => tab.kind === 'detail')
+    .map((tab) => tab.specId)
+  const activeSpecId = activeTab.kind === 'detail' ? activeTab.specId : read(selectedSpecIdAtom)
+
   const shared = {
-    onOpenGateway: () => {
-      clearFeedback()
-      set(routeAtom, 'gateway')
-      void loadGatewayInfo()
-    },
+    onOpenGateway: openGatewayTab,
     onError: reportError,
     onNotify: (message: string) => set(bannerNoticeAtom, message),
     onClearFeedback: clearFeedback
   }
 
-  let content = null
-  if (route === 'gateway') {
-    content = (
-      <Stack gap="md">
-        <FeedbackHeader workspacePath={workspacePath} />
-        <GatewaySetupView
-          gatewayUrl={read(gatewayUrlAtom)}
-          gatewayStatus={gatewayStatus}
-          onBack={() => {
-            clearFeedback()
-            set(routeAtom, selectedSpecId ? 'detail' : 'list')
-          }}
-          onGatewayChanged={() => loadGatewayInfo()}
-          {...shared}
-        />
-      </Stack>
+  let bodyContent = null
+  if (activeTab.kind === 'gateway') {
+    bodyContent = (
+      <GatewaySetupView
+        gatewayUrl={read(gatewayUrlAtom)}
+        gatewayStatus={gatewayStatus}
+        onBack={() => closePanelTab(GATEWAY_TAB_ID)}
+        onGatewayChanged={() => loadGatewayInfo()}
+        {...shared}
+      />
     )
   } else if (listState.loading && !listState.data) {
-    content = (
+    bodyContent = (
       <Stack gap="md">
         <Heading level={2}>需求中心</Heading>
         <Skeleton shape="block" lines={4} label="正在加载规格工作区" />
@@ -490,66 +706,72 @@ export default function Panel() {
   } else {
     const listData = listState.data
     if (!listData || listData.unsupportedReason !== null || !listData.workspace) {
-      content = (
-        <Stack gap="md">
-          <FeedbackHeader workspacePath={workspacePath} />
-          <UnsupportedWorkspaceView
-            workspace={listData?.workspace ?? null}
-            unsupportedReason={listData?.unsupportedReason ?? 'no-workspace'}
-            configErrors={listData?.configErrors ?? []}
-            pendingInit={read(pendingInitAtom)}
-            onInitWorkspace={startWorkspaceInit}
-            onOpenGateway={shared.onOpenGateway}
-            onOpenConfigHelp={() => toggleHelp('config')}
-            onRefreshList={() => void loadSpecList(undefined, { force: true })}
-          />
-        </Stack>
+      bodyContent = (
+        <UnsupportedWorkspaceView
+          workspace={listData?.workspace ?? null}
+          unsupportedReason={listData?.unsupportedReason ?? 'no-workspace'}
+          configErrors={listData?.configErrors ?? []}
+          pendingInit={read(pendingInitAtom)}
+          onInitWorkspace={startWorkspaceInit}
+          onOpenGateway={openGatewayTab}
+          onOpenConfigHelp={() => toggleHelp('config')}
+          onRefreshList={() => void loadSpecList(undefined, { force: true })}
+        />
+      )
+    } else if (activeTab.kind === 'detail') {
+      const detailEntry = detailBySpecId[activeTab.specId] ?? { loading: true, data: null }
+      const subTab = detailSubTabs[activeTab.specId] ?? read(activeTabAtom)
+      bodyContent = (
+        <SpecDetailView
+          specId={activeTab.specId}
+          loading={detailEntry.loading}
+          detail={detailEntry.data}
+          activeTab={subTab}
+          gatewayConfigured={gatewayConfigured}
+          onTabChange={(tab) => setDetailSubTab(activeTab.specId, tab)}
+          onBack={() => selectPanelTab(LIST_TAB_ID)}
+          onCloseTab={() => closePanelTab(activeTab.id)}
+          onRefreshDetail={() => loadSpecDetail(activeTab.specId, undefined, { force: true })}
+          onRefreshList={() => loadSpecList(undefined, { force: true }).then(() => undefined)}
+          onRunPatched={patchRunInDetail}
+          {...shared}
+        />
       )
     } else {
-      const gatewayConfigured = gatewayStatus?.configured ?? false
-      if (route === 'detail' && selectedSpecId) {
-        content = (
-          <Stack gap="md">
-            <FeedbackHeader workspacePath={workspacePath} />
-            <SpecDetailView
-              specId={selectedSpecId}
-              loading={detailState.loading}
-              detail={detailState.data}
-              activeTab={read(activeTabAtom)}
-              gatewayConfigured={gatewayConfigured}
-              onTabChange={(tab) => set(activeTabAtom, tab)}
-              onBack={() => {
-                clearFeedback()
-                set(routeAtom, 'list')
-              }}
-              onRefreshDetail={() => loadSpecDetail(selectedSpecId, undefined, { force: true })}
-              onRefreshList={() => loadSpecList(undefined, { force: true }).then(() => undefined)}
-              onRunPatched={patchRunInDetail}
-              {...shared}
-            />
-          </Stack>
-        )
-      } else {
-        content = (
-          <Stack gap="md">
-            <FeedbackHeader workspacePath={workspacePath} />
-            <SpecListView
-              workspace={listData.workspace}
-              specs={listData.specs}
-              gatewayConfigured={gatewayConfigured}
-              onSelectSpec={(specId) => openSpecDetail(specId)}
-              onSpecCreated={async (specId) => {
-                await loadSpecList(undefined, { force: true })
-                await openSpecDetail(specId, 'lint')
-              }}
-              onRefresh={() => loadSpecList(undefined, { force: true }).then(() => undefined)}
-              {...shared}
-            />
-          </Stack>
-        )
-      }
+      bodyContent = (
+        <SpecListView
+          workspace={listData.workspace}
+          specs={listData.specs}
+          openSpecIds={openSpecIds}
+          gatewayConfigured={gatewayConfigured}
+          onSelectSpec={(specId) => openSpecTab(specId)}
+          onSpecCreated={async (specId) => {
+            await loadSpecList(undefined, { force: true })
+            await openSpecTab(specId, 'lint')
+          }}
+          onRefresh={() => loadSpecList(undefined, { force: true }).then(() => undefined)}
+          {...shared}
+        />
+      )
     }
   }
 
-  return <Box padding="md">{content}</Box>
+  return (
+    <Box direction="column" gap="md" padding="md">
+      <PanelTabBar
+        tabs={tabsState.tabs}
+        activeTabId={activeTab.id}
+        specCount={listState.data?.specs.length ?? 0}
+        gatewayConfigured={gatewayConfigured}
+        onSelectTab={selectPanelTab}
+        onCloseTab={closePanelTab}
+        onCloseOtherTabs={closeOtherPanelTabs}
+        onOpenGateway={openGatewayTab}
+      />
+      <Box direction="column" gap="md" grow minWidth={0}>
+        <FeedbackHeader workspacePath={workspacePath} selectedSpecId={activeSpecId} />
+        {bodyContent}
+      </Box>
+    </Box>
+  )
 }
