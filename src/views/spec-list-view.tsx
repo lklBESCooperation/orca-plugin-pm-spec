@@ -28,6 +28,7 @@ import type { SpecSummary, WorkspaceInfo } from '../protocol.ts'
 export type SpecListViewProps = {
   workspace: WorkspaceInfo
   specs: SpecSummary[]
+  openSpecIds?: readonly string[]
   gatewayConfigured: boolean
   onSelectSpec: (specId: string) => Promise<void>
   onSpecCreated: (specId: string) => Promise<void>
@@ -247,12 +248,14 @@ function SpecItemCard({
   spec,
   openingId,
   openingFileId,
+  isOpenInTab,
   onOpenSpec,
   onOpenFile
 }: {
   spec: SpecSummary
   openingId: string | null
   openingFileId: string | null
+  isOpenInTab: boolean
   onOpenSpec: () => void
   onOpenFile: () => void
 }) {
@@ -283,6 +286,7 @@ function SpecItemCard({
               {spec.title}
             </Text>
             <Badge tone="neutral">v{spec.version}</Badge>
+            {isOpenInTab ? <Badge tone="accent">已打开</Badge> : null}
           </Row>
           <Row gap="xs" align="center" wrap>
             <Button
@@ -302,7 +306,7 @@ function SpecItemCard({
               disabled={openingId !== null}
               onPress={onOpenSpec}
             >
-              {isOpeningThis ? '进入中…' : '查看详情'}
+              {isOpeningThis ? '进入中…' : isOpenInTab ? '切至标签页' : '查看详情'}
             </Button>
           </Row>
         </Row>
@@ -381,6 +385,7 @@ export function SpecListView(props: SpecListViewProps) {
   const visible = ordered.slice(0, visibleLimit)
   const remainingCount = Math.max(0, ordered.length - visible.length)
   const hasActiveFilter = statusFilter !== 'all' || keyword.length > 0
+  const openSpecIdSet = new Set(props.openSpecIds ?? [])
 
   return (
     <Stack gap="md">
@@ -644,6 +649,7 @@ export function SpecListView(props: SpecListViewProps) {
                   spec={spec}
                   openingId={openingId}
                   openingFileId={openingFileId}
+                  isOpenInTab={openSpecIdSet.has(spec.specId)}
                   onOpenSpec={() => void handleOpenSpec(props, spec.specId)}
                   onOpenFile={() => void handleOpenFile(props, spec.specId)}
                 />

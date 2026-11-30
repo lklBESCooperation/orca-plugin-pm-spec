@@ -39,6 +39,7 @@ export type SpecDetailViewProps = {
   gatewayConfigured: boolean
   onTabChange: (tab: DetailTabKey) => void
   onBack: () => void
+  onCloseTab?: () => void
   onOpenGateway: () => void
   onRefreshDetail: () => Promise<void>
   onRefreshList: () => Promise<void>
@@ -132,13 +133,20 @@ export function SpecDetailView(props: SpecDetailViewProps) {
   if (!detail) {
     return (
       <Stack gap="md">
-        <Row justify="between" align="center">
+        <Row justify="between" align="center" wrap gap="xs">
           <Button size="sm" variant="ghost" onPress={props.onBack}>
             ← 返回列表
           </Button>
-          <Button size="sm" variant="ghost" icon="settings" onPress={props.onOpenGateway}>
-            网关设置
-          </Button>
+          <Row gap="xs" align="center">
+            <Button size="sm" variant="ghost" icon="settings" onPress={props.onOpenGateway}>
+              网关设置
+            </Button>
+            {props.onCloseTab ? (
+              <Button size="sm" variant="ghost" icon="close" onPress={props.onCloseTab}>
+                关闭标签
+              </Button>
+            ) : null}
+          </Row>
         </Row>
         {props.loading ? (
           <Stack gap="sm">
@@ -184,6 +192,11 @@ export function SpecDetailView(props: SpecDetailViewProps) {
           <Button size="sm" variant="ghost" icon="settings" onPress={props.onOpenGateway}>
             网关设置
           </Button>
+          {props.onCloseTab ? (
+            <Button size="sm" variant="ghost" icon="close" onPress={props.onCloseTab}>
+              关闭标签
+            </Button>
+          ) : null}
         </Row>
       </Row>
 
